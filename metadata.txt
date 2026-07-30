@@ -1,0 +1,26 @@
+[general]
+name=CAD Measure tool
+
+qgisMinimumVersion=3.16
+supportsQt6=true
+
+description=CAD-like measurement of distance, angle and area in the current project CRS.
+
+description[uk]=CAD-вимірювання довжини, кута та площі у системі координат поточного проєкту.
+
+about=Adds CAD measurement to the standard QGIS measurement dropdown on the Attributes toolbar and to the Plugins menu. Uses project snapping and the standard QGIS measurement appearance.
+about[uk]=Додає CAD-вимірювання до стандартного списку інструментів вимірювання на панелі «Атрибути» та до меню «Плагіни». Використовує прив’язування проєкту і стандартне оформлення вимірювань QGIS.
+
+version=1.0.0
+
+author=Стьопа
+email=brych92@gmail.com
+
+category=Vector
+
+tracker=https://github.com/brych92/CRS_Magic/issues
+repository=https://github.com/brych92/CRS_Magic
+icon=icon.png
+experimental=false
+homepage=https://github.com/brych92/CRS_Magic
+changelog= 1 - перша
