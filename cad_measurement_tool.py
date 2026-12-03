@@ -1,3 +1,5 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Stepan Brych
 """CAD-style measurement in the QGIS measurement dropdown and OSPT."""
 
 import math

@@ -1,12 +1,5 @@
-"""Embeddable OSPT integration. API 1, implementation 10.
-
-Copy this file and the adjacent OSPT_integration media directory into a
-plugin. See docs/OSPT_integration.md. Only qgis.PyQt is required.
-
-The main-window state is deliberately made of plain dictionaries: separately
-imported copies share it without class-identity checks. Facades always resolve
-the current controller. Qt originals remain owned by their plugins.
-"""
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (c) 2026 Stepan Brych
 
 import math
 import random
