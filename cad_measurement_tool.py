@@ -1,9 +1,10 @@
-"""CAD-like measurement tool integrated with the native QGIS measure menu."""
+"""CAD-style measurement in the QGIS measurement dropdown and OSPT."""
 
 import math
 import os
 
 from qgis.core import (
+    Qgis,
     QgsApplication,
     QgsDistanceArea,
     QgsGeometry,
@@ -14,26 +15,25 @@ from qgis.core import (
     QgsUnitTypes,
     QgsWkbTypes,
 )
-from qgis.PyQt.QtCore import QCoreApplication, QLocale, Qt, QTimer, QTranslator
-from qgis.PyQt.QtGui import QColor, QCursor, QIcon, QPalette
-from qgis.PyQt.QtWidgets import QLabel, QToolBar, QToolButton
+from qgis.PyQt.QtCore import (
+    QCoreApplication, QEvent, QLocale, QObject, Qt, QTranslator,
+)
+from qgis.PyQt.QtGui import QColor, QCursor, QIcon, QKeySequence, QPalette
+from qgis.PyQt.QtWidgets import QLabel, QToolButton
 from qgis.gui import QgsMapToolEmitPoint, QgsRubberBand, QgsSnapIndicator
 
 try:
-    # QAction moved from QtWidgets in Qt 5 to QtGui in Qt 6.
-    from qgis.PyQt.QtGui import QAction
+    from qgis.PyQt.QtGui import QAction, QShortcut
 except ImportError:
-    from qgis.PyQt.QtWidgets import QAction
+    from qgis.PyQt.QtWidgets import QAction, QShortcut
+
+from .OSPT_integration import uaSPT
 
 
-PLUGIN_MENU = "&CAD Measure tool"
-MEASURE_ACTION_NAMES = {
-    "mActionMeasure",
-    "mActionMeasureArea",
-    "mActionMeasureAngle",
-    "mActionMeasureAzimuth",
-    "mActionMeasureBearing",
-}
+MEASURE_SHORTCUT = QKeySequence("Ctrl+Shift+M")
+DEFAULT_MEASURE_SETTING = "cad_measure/default_measure_action"
+SHORTCUT_MEASURE_SETTING = "cad_measure/shortcut_measure_action"
+DISPLAY_ZERO_THRESHOLD = 0.001
 
 
 def _tool_tr(message):
@@ -67,10 +67,6 @@ def polygon_area(points):
     if len(points) < 3:
         return 0.0
 
-    ring = [QgsPointXY(point) for point in points]
-    if ring[0] != ring[-1]:
-        ring.append(QgsPointXY(ring[0]))
-
     try:
         geometry = _polygon_geometry(points)
         area = geometry.area()
@@ -80,6 +76,9 @@ def polygon_area(points):
         # An invalid live sketch must never break the interactive map tool.
         pass
 
+    ring = [QgsPointXY(point) for point in points]
+    if ring[0] != ring[-1]:
+        ring.append(QgsPointXY(ring[0]))
     twice_area = 0.0
     for first, second in zip(ring, ring[1:]):
         twice_area += first.x() * second.y() - second.x() * first.y()
@@ -106,22 +105,34 @@ def _polygon_geometry(points):
     return geometry
 
 
-def measurement_values(fixed_points, cursor_point, unit_to_meters=1.0):
+def measurement_values(
+    fixed_points,
+    cursor_point,
+    unit_to_meters=1.0,
+    fixed_length=None,
+):
     """Calculate live Cartesian values for fixed vertices plus the cursor."""
     if not fixed_points or cursor_point is None:
         return None
 
     live_segment = segment_length(fixed_points[-1], cursor_point)
-    fixed_length = sum(
-        segment_length(first, second)
-        for first, second in zip(fixed_points, fixed_points[1:])
+    units_known = (
+        unit_to_meters is not None
+        and math.isfinite(unit_to_meters)
+        and unit_to_meters > 0
     )
-    factor = unit_to_meters if math.isfinite(unit_to_meters) else 1.0
+    factor = unit_to_meters if units_known else 1.0
+    if fixed_length is None:
+        fixed_length = sum(
+            segment_length(first, second)
+            for first, second in zip(fixed_points, fixed_points[1:])
+        ) * factor
     values = {
-        "total_m": (fixed_length + live_segment) * factor,
+        "total_m": fixed_length + live_segment * factor,
         "segment_m": live_segment * factor,
         "angle_deg": None,
         "area_m2": 0.0,
+        "units_known": units_known,
     }
     if len(fixed_points) >= 2:
         values["angle_deg"] = angle_degrees(
@@ -141,17 +152,20 @@ def geographic_measurement_values(
     crs,
     transform_context,
     ellipsoid,
+    distance_area=None,
+    fixed_length_m=None,
 ):
     """Measure geographic coordinates geodesically and return metric values."""
     if not fixed_points or cursor_point is None:
         return None
 
-    distance_area = QgsDistanceArea()
-    distance_area.setSourceCrs(crs, transform_context)
-    if ellipsoid and str(ellipsoid).upper() != "NONE":
-        distance_area.setEllipsoid(ellipsoid)
-    elif crs.ellipsoidAcronym():
-        distance_area.setEllipsoid(crs.ellipsoidAcronym())
+    if distance_area is None:
+        distance_area = QgsDistanceArea()
+        distance_area.setSourceCrs(crs, transform_context)
+        if ellipsoid and str(ellipsoid).upper() != "NONE":
+            distance_area.setEllipsoid(ellipsoid)
+        elif crs.ellipsoidAcronym():
+            distance_area.setEllipsoid(crs.ellipsoidAcronym())
 
     def length_m(first, second):
         measured = distance_area.measureLine(first, second)
@@ -161,14 +175,17 @@ def geographic_measurement_values(
         )
 
     live_segment = length_m(fixed_points[-1], cursor_point)
-    values = {
-        "total_m": live_segment + sum(
+    if fixed_length_m is None:
+        fixed_length_m = sum(
             length_m(first, second)
             for first, second in zip(fixed_points, fixed_points[1:])
-        ),
+        )
+    values = {
+        "total_m": live_segment + fixed_length_m,
         "segment_m": live_segment,
         "angle_deg": None,
         "area_m2": 0.0,
+        "units_known": True,
     }
     if len(fixed_points) < 2:
         return values
@@ -204,10 +221,16 @@ def geographic_measurement_values(
 def _format_number(value, decimals=2):
     if not math.isfinite(value):
         return "—"
-    return f"{value:,.{decimals}f}".replace(",", " ")
+    return QLocale().toString(value, "f", decimals)
+
+
+def _is_display_zero(value):
+    return math.isfinite(value) and abs(value) < DISPLAY_ZERO_THRESHOLD
 
 
 def _distance_unit_to_meters(crs):
+    if not crs.isValid() or crs.mapUnits() == QgsUnitTypes.DistanceUnknownUnit:
+        return None
     try:
         factor = QgsUnitTypes.fromUnitToUnitFactor(
             crs.mapUnits(),
@@ -217,17 +240,209 @@ def _distance_unit_to_meters(crs):
             return factor
     except Exception:
         pass
-    return 1.0
+    return None
 
 
-def _unit_label(unit, fallback):
+def _settings_value(settings, keys, default, value_type=None):
+    for key in keys:
+        if settings.contains(key):
+            if value_type is None:
+                return settings.value(key, default)
+            return settings.value(key, default, type=value_type)
+    return default
+
+
+def _language_code():
+    active_translation = getattr(QgsApplication.instance(), "translation", None)
+    locale = active_translation() if active_translation is not None else ""
+    locale = locale or QgsApplication.locale()
+    return str(locale).replace("-", "_").split("_", 1)[0].lower()
+
+
+def _arbitrary_unit_label(square=False):
+    source = "a.u.²" if square else "a.u."
+    translated = _tool_tr(source)
+    if translated != source:
+        return translated
+    if _language_code() == "uk":
+        return "ум. од.²" if square else "ум. од."
+    return source
+
+
+def _measurement_format_options(project):
+    settings = QgsSettings()
+    decimals = _settings_value(
+        settings,
+        (
+            "measure/decimal-places",
+            "qgis/measure/decimalplaces",
+            "/qgis/measure/decimalplaces",
+        ),
+        3,
+        int,
+    )
+    keep_base_unit = _settings_value(
+        settings,
+        (
+            "measure/keep-base-unit",
+            "qgis/measure/keepbaseunit",
+            "/qgis/measure/keepbaseunit",
+        ),
+        Qgis.QGIS_VERSION_INT >= 40000,
+        bool,
+    )
+
+    distance_unit = project.distanceUnits()
+    if distance_unit == QgsUnitTypes.DistanceUnknownUnit:
+        distance_unit = project.crs().mapUnits()
+
+    area_unit = project.areaUnits()
+    if area_unit == QgsUnitTypes.AreaUnknownUnit:
+        try:
+            area_unit = QgsUnitTypes.distanceToAreaUnit(project.crs().mapUnits())
+        except Exception:
+            area_unit = QgsUnitTypes.AreaUnknownUnit
+
+    angle_unit_text = _settings_value(
+        settings,
+        ("qgis/measure/angleunits", "/qgis/measure/angleunits"),
+        QgsUnitTypes.encodeUnit(QgsUnitTypes.AngleDegrees),
+        str,
+    )
+    angle_unit, angle_ok = QgsUnitTypes.decodeAngleUnit(angle_unit_text)
+    if not angle_ok:
+        angle_unit = QgsUnitTypes.AngleDegrees
+
+    return {
+        "decimals": max(0, int(decimals)),
+        "keep_base_unit": bool(keep_base_unit),
+        "distance_unit": distance_unit,
+        "area_unit": area_unit,
+        "angle_unit": angle_unit,
+    }
+
+
+def _format_distance(value_m, options, units_known=True):
+    decimals = options["decimals"]
+    unit = options["distance_unit"]
+    if not units_known or unit == QgsUnitTypes.DistanceUnknownUnit:
+        if _is_display_zero(value_m):
+            return "—"
+        return f"{_format_number(value_m, decimals)} {_arbitrary_unit_label()}"
     try:
-        label = QgsUnitTypes.toAbbreviatedString(unit)
-        if label:
-            return label
+        factor = QgsUnitTypes.fromUnitToUnitFactor(
+            QgsUnitTypes.DistanceMeters,
+            unit,
+        )
+        value = value_m * factor
+        keep_base_unit = options["keep_base_unit"]
+        if unit in (
+            QgsUnitTypes.DistanceMeters,
+            QgsUnitTypes.DistanceCentimeters,
+            QgsUnitTypes.DistanceMillimeters,
+        ):
+            if value == 0:
+                return "—"
+            if abs(value_m) > 10_000:
+                value = value_m / 1000
+                unit = QgsUnitTypes.DistanceKilometers
+            elif unit == QgsUnitTypes.DistanceMeters and abs(value) < 0.5:
+                value *= 100
+                unit = QgsUnitTypes.DistanceCentimeters
+            if unit == QgsUnitTypes.DistanceCentimeters and abs(value) < 0.5:
+                value *= 10
+                unit = QgsUnitTypes.DistanceMillimeters
+            keep_base_unit = True
+        elif _is_display_zero(value):
+            return "—"
+        if (
+            unit == QgsUnitTypes.DistanceDegrees
+            and 0 < abs(value) < 1
+        ):
+            decimals = max(
+                decimals,
+                int(round(math.log10(1.0 / abs(value)))) + 1,
+            )
+        return QgsDistanceArea.formatDistance(
+            value,
+            decimals,
+            unit,
+            keep_base_unit,
+        )
     except Exception:
-        pass
-    return fallback
+        if _is_display_zero(value_m):
+            return "—"
+        return f"{_format_number(value_m, decimals)} {_arbitrary_unit_label()}"
+
+
+def _format_area(value_m2, options, units_known=True):
+    decimals = options["decimals"]
+    unit = options["area_unit"]
+    if not units_known or unit == QgsUnitTypes.AreaUnknownUnit:
+        if _is_display_zero(value_m2):
+            return "—"
+        return f"{_format_number(value_m2, decimals)} {_arbitrary_unit_label(True)}"
+    try:
+        if abs(value_m2) > 100_000 and unit in (
+            QgsUnitTypes.AreaSquareMeters,
+            QgsUnitTypes.AreaSquareCentimeters,
+            QgsUnitTypes.AreaSquareMillimeters,
+            QgsUnitTypes.AreaHectares,
+        ):
+            unit = QgsUnitTypes.AreaSquareKilometers
+        factor = QgsUnitTypes.fromUnitToUnitFactor(
+            QgsUnitTypes.AreaSquareMeters,
+            unit,
+        )
+        value = value_m2 * factor
+        if unit in (
+            QgsUnitTypes.AreaSquareMeters,
+            QgsUnitTypes.AreaSquareCentimeters,
+            QgsUnitTypes.AreaSquareMillimeters,
+        ):
+            if value == 0:
+                return "—"
+            if unit == QgsUnitTypes.AreaSquareMeters and abs(value) < 0.01:
+                value *= 10000
+                unit = QgsUnitTypes.AreaSquareCentimeters
+            if unit == QgsUnitTypes.AreaSquareCentimeters and abs(value) < 0.01:
+                value *= 100
+                unit = QgsUnitTypes.AreaSquareMillimeters
+        elif _is_display_zero(value):
+            return "—"
+        return QgsDistanceArea.formatArea(
+            value,
+            decimals,
+            unit,
+            True,
+        )
+    except Exception:
+        if _is_display_zero(value_m2):
+            return "—"
+        return f"{_format_number(value_m2, decimals)} {_arbitrary_unit_label(True)}"
+
+
+def _format_angle(value_degrees, options):
+    if value_degrees is None or not math.isfinite(value_degrees):
+        return "—"
+    unit = options["angle_unit"]
+    try:
+        factor = QgsUnitTypes.fromUnitToUnitFactor(
+            QgsUnitTypes.AngleDegrees,
+            unit,
+        )
+        value = value_degrees * factor
+        if _is_display_zero(value):
+            return "—"
+        return QgsUnitTypes.formatAngle(
+            value,
+            options["decimals"],
+            unit,
+        )
+    except Exception:
+        if _is_display_zero(value_degrees):
+            return "—"
+        return f"{_format_number(value_degrees, options['decimals'])}°"
 
 
 def _standard_measure_color():
@@ -254,6 +469,12 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
 
         self._fixed_points = []
         self._cursor_point = None
+        self._fixed_length = 0.0
+        self._measurement_context_key = None
+        self._measurement_crs = None
+        self._unit_to_meters_factor = None
+        self._distance_area = None
+        self._format_options = None
         self._line_band = QgsRubberBand(
             self._canvas,
             QgsWkbTypes.LineGeometry,
@@ -284,6 +505,7 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
     def activate_tool(self):
         self.reset()
         self._apply_standard_appearance()
+        self._prepare_measurement_context()
         self._canvas.setMapTool(self)
         self._canvas.setFocus()
         return True
@@ -325,6 +547,7 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
     def reset(self):
         self._fixed_points = []
         self._cursor_point = None
+        self._fixed_length = 0.0
         if self._line_band is not None:
             self._line_band.reset(QgsWkbTypes.LineGeometry)
         if self._area_band is not None:
@@ -334,24 +557,71 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
         if self._snap_indicator is not None:
             self._snap_indicator.setMatch(QgsPointLocator.Match())
 
-    def _unit_to_meters(self):
-        return _distance_unit_to_meters(QgsProject.instance().crs())
-
-    def _measurement_values(self):
+    def _current_measurement_context_key(self):
         project = QgsProject.instance()
         crs = project.crs()
+        return (
+            crs.srsid(),
+            crs.authid(),
+            crs.mapUnits(),
+            str(project.ellipsoid()),
+            project.distanceUnits(),
+            project.areaUnits(),
+        )
+
+    def _prepare_measurement_context(self):
+        project = QgsProject.instance()
+        crs = project.crs()
+        self._measurement_context_key = self._current_measurement_context_key()
+        self._measurement_crs = crs
+        self._unit_to_meters_factor = _distance_unit_to_meters(crs)
+        self._format_options = _measurement_format_options(project)
+        self._distance_area = None
         if crs.isGeographic():
+            distance_area = QgsDistanceArea()
+            distance_area.setSourceCrs(crs, project.transformContext())
+            ellipsoid = project.ellipsoid()
+            if ellipsoid and str(ellipsoid).upper() != "NONE":
+                distance_area.setEllipsoid(ellipsoid)
+            elif crs.ellipsoidAcronym():
+                distance_area.setEllipsoid(crs.ellipsoidAcronym())
+            self._distance_area = distance_area
+
+    def _ensure_measurement_context(self):
+        if self._measurement_context_key != self._current_measurement_context_key():
+            self.reset()
+            self._prepare_measurement_context()
+
+    def _fixed_segment_length(self, first, second):
+        if self._measurement_crs.isGeographic():
+            measured = self._distance_area.measureLine(first, second)
+            return self._distance_area.convertLengthMeasurement(
+                measured,
+                QgsUnitTypes.DistanceMeters,
+            )
+        factor = self._unit_to_meters_factor
+        if factor is None:
+            factor = 1.0
+        return segment_length(first, second) * factor
+
+    def _measurement_values(self):
+        self._ensure_measurement_context()
+        project = QgsProject.instance()
+        if self._measurement_crs.isGeographic():
             return geographic_measurement_values(
                 self._fixed_points,
                 self._cursor_point,
-                crs,
+                self._measurement_crs,
                 project.transformContext(),
                 project.ellipsoid(),
+                self._distance_area,
+                self._fixed_length,
             )
         return measurement_values(
             self._fixed_points,
             self._cursor_point,
-            self._unit_to_meters(),
+            self._unit_to_meters_factor,
+            self._fixed_length,
         )
 
     def _snapped_point(self, event, relaxed=False):
@@ -366,8 +636,6 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
         return QgsPointXY(event.mapPoint())
 
     def _tooltip_html(self, values):
-        distance_unit = _unit_label(QgsUnitTypes.DistanceMeters, "m")
-        area_unit = _unit_label(QgsUnitTypes.AreaSquareMeters, "m²")
         label_style = (
             f"color:{self._tooltip_label_color}; padding-right:12px;"
         )
@@ -385,25 +653,42 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
         if len(self._fixed_points) == 1:
             rows = row(
                 _tool_tr("Length"),
-                f"{_format_number(values['segment_m'])} {distance_unit}",
+                _format_distance(
+                    values["segment_m"],
+                    self._format_options,
+                    values["units_known"],
+                ),
             )
         else:
-            angle = values["angle_deg"]
-            angle_text = "—" if angle is None else f"{_format_number(angle, 1)}°"
             rows = "".join(
                 (
                     row(
                         _tool_tr("Total length"),
-                        f"{_format_number(values['total_m'])} {distance_unit}",
+                        _format_distance(
+                            values["total_m"],
+                            self._format_options,
+                            values["units_known"],
+                        ),
                     ),
                     row(
                         _tool_tr("Last segment"),
-                        f"{_format_number(values['segment_m'])} {distance_unit}",
+                        _format_distance(
+                            values["segment_m"],
+                            self._format_options,
+                            values["units_known"],
+                        ),
                     ),
-                    row(_tool_tr("Angle"), angle_text),
+                    row(
+                        _tool_tr("Angle"),
+                        _format_angle(values["angle_deg"], self._format_options),
+                    ),
                     row(
                         _tool_tr("Area"),
-                        f"{_format_number(values['area_m2'])} {area_unit}",
+                        _format_area(
+                            values["area_m2"],
+                            self._format_options,
+                            values["units_known"],
+                        ),
                     ),
                 )
             )
@@ -445,14 +730,18 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
             self._area_band.reset(QgsWkbTypes.PolygonGeometry)
 
         values = self._measurement_values()
+        if values is None:
+            return
         self._tooltip.setText(self._tooltip_html(values))
-        self._tooltip.adjustSize()
         if mouse_position is not None:
             self._move_tooltip(mouse_position)
+        else:
+            self._tooltip.adjustSize()
         self._tooltip.show()
         self._tooltip.raise_()
 
     def canvasMoveEvent(self, event):
+        self._ensure_measurement_context()
         # Relaxed hover snapping avoids synchronously building snapping indexes.
         snapped_point = self._snapped_point(event, relaxed=True)
         if not self._fixed_points:
@@ -461,6 +750,7 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
         self._update_preview(event.pos())
 
     def canvasReleaseEvent(self, event):
+        self._ensure_measurement_context()
         if event.button() == Qt.MouseButton.RightButton:
             self.reset()
             return
@@ -468,6 +758,11 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
             return
 
         point = self._snapped_point(event)
+        if self._fixed_points:
+            self._fixed_length += self._fixed_segment_length(
+                self._fixed_points[-1],
+                point,
+            )
         self._fixed_points.append(point)
         self._cursor_point = QgsPointXY(point)
         self._update_preview(event.pos())
@@ -475,6 +770,15 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
     def keyPressEvent(self, event):
         if event.key() in (Qt.Key.Key_Backspace, Qt.Key.Key_Delete):
             if self._fixed_points:
+                if len(self._fixed_points) >= 2:
+                    self._fixed_length = max(
+                        0.0,
+                        self._fixed_length
+                        - self._fixed_segment_length(
+                            self._fixed_points[-2],
+                            self._fixed_points[-1],
+                        ),
+                    )
                 self._fixed_points.pop()
                 if self._fixed_points:
                     self._update_preview()
@@ -513,28 +817,29 @@ class ProjectCrsMeasurementTool(QgsMapToolEmitPoint):
         self.deleteLater()
 
 
-class CadMeasurementPlugin:
-    """QGIS plugin controller and native UI integration."""
+class CadMeasurementPlugin(QObject):
+    """QGIS plugin controller and Attributes toolbar integration."""
 
     def __init__(self, iface):
+        super().__init__(iface.mainWindow())
         self.iface = iface
         self.plugin_dir = os.path.dirname(__file__)
         self.translator = None
         self.action = None
+        self.ospt_action = None
+        self.ospt = None
         self.map_tool = None
-        self.native_menu = None
-        self.attributes_toolbar = None
-        self.action_group = None
-        self.fallback_toolbar_icon = False
+        self.measure_button = None
+        self.native_default = None
+        self.native_measure = None
+        self.shortcut_action = None
+        self.fallback_shortcut = None
 
     def tr(self, message):
         return QCoreApplication.translate("CadMeasurementPlugin", message)
 
     def _load_translator(self):
-        locale = QgsSettings().value("locale/userLocale", "", type=str)
-        if not locale:
-            locale = QLocale.system().name()
-        language = str(locale).split("_", 1)[0].lower()
+        language = _language_code()
         translation_path = os.path.join(
             self.plugin_dir,
             "i18n",
@@ -554,7 +859,7 @@ class CadMeasurementPlugin:
         self.action = QAction(
             QIcon(os.path.join(self.plugin_dir, "icon.png")),
             self.tr("CAD measurement in project CRS"),
-            self.iface.mainWindow(),
+            self,
         )
         self.action.setObjectName("cadMeasureProjectCrsAction")
         self.action.setToolTip(
@@ -564,177 +869,130 @@ class CadMeasurementPlugin:
             )
         )
         self.action.setCheckable(True)
-        self.action.triggered.connect(self.activate_measurement_tool)
+        self.action.triggered.connect(self._activate_from_measure_button)
+        self.ospt_action = QAction(self.action.icon(), "CAD Measure", self)
+        self.ospt_action.setToolTip(self.action.toolTip())
+        self.ospt_action.setCheckable(True)
+        self.ospt_action.triggered.connect(self.activate_measurement_tool)
         self.map_tool.activated.connect(self._map_tool_activated)
         self.map_tool.deactivated.connect(self._map_tool_deactivated)
 
-        self.iface.addPluginToMenu(PLUGIN_MENU, self.action)
-        self._add_action_to_measure_dropdown()
-        # In some QGIS builds the toolbar tool button gets its menu after
-        # Python plugins are initialized. Retry after the event loop starts.
-        QTimer.singleShot(0, self._ensure_action_in_measure_dropdown)
-        QTimer.singleShot(750, self._ensure_action_in_measure_dropdown)
+        self._integrate_measure_button()
+        self.ospt = uaSPT(
+            iface=self.iface,
+            plugin_id="cad_measure",
+            plugin_menu_name=self.ospt_action.text(),
+            plugin_menu_icon=self.ospt_action.icon(),
+        )
+        self.ospt.add_action("measure", self.ospt_action, toolbar=True)
 
-    def _native_measure_action(self):
-        action_getter = getattr(self.iface, "actionMeasure", None)
-        return action_getter() if action_getter is not None else None
+    def _integrate_measure_button(self):
+        toolbar = self.iface.attributesToolBar()
+        self.native_measure = self.iface.actionMeasure()
+        if toolbar is None or self.native_measure is None:
+            return
 
-    def _attributes_tool_bar(self):
-        toolbar_getter = getattr(self.iface, "attributesToolBar", None)
-        if toolbar_getter is not None:
-            toolbar = toolbar_getter()
-            if toolbar is not None:
-                return toolbar
+        for button in toolbar.findChildren(QToolButton):
+            actions = button.actions()
+            if self.native_measure in actions:
+                self.measure_button = button
+                break
+        if self.measure_button is None:
+            return
 
-        for toolbar in self.iface.mainWindow().findChildren(QToolBar):
-            if toolbar.objectName() in {
-                "mAttributesToolBar",
-                "Attributes",
-            }:
-                return toolbar
-        return None
+        self.native_default = button.defaultAction() or self.native_measure
+        button.insertAction(actions[0], self.action)
+        settings = QgsSettings()
+        saved_default = settings.value(DEFAULT_MEASURE_SETTING, self.action.objectName(), type=str)
+        default_action = next(
+            (action for action in actions if action.objectName() == saved_default),
+            self.action,
+        )
+        button.setDefaultAction(default_action)
+        button.triggered.connect(self._remember_button_action)
+        saved_shortcut = settings.value(SHORTCUT_MEASURE_SETTING, "", type=str)
+        self.shortcut_action = (
+            self.native_measure if saved_shortcut == self.native_measure.objectName()
+            else self.action
+        )
 
-    def _find_measure_menu(self, toolbar, native_measure_action):
-        def is_measure_menu(menu):
-            if menu is None:
-                return False
-            menu_actions = menu.actions()
-            return native_measure_action in menu_actions or any(
-                action.objectName() in MEASURE_ACTION_NAMES
-                for action in menu_actions
-            )
+        # Reuse the native key binding when present so there is only one Qt shortcut.
+        self.fallback_shortcut = QShortcut(MEASURE_SHORTCUT, self.iface.mainWindow())
+        self.fallback_shortcut.activated.connect(self._activate_shortcut)
+        self.native_measure.installEventFilter(self)
+        self.native_measure.triggered.connect(self._remember_native_measure)
+        self.native_measure.changed.connect(self._update_fallback_shortcut)
+        self._update_fallback_shortcut()
 
-        def menu_from_button(tool_button):
-            if not isinstance(tool_button, QToolButton):
-                return None
-            menu = tool_button.menu()
-            if menu is None:
-                return None
-            default_action = tool_button.defaultAction()
-            if (
-                default_action is native_measure_action
-                or (
-                    default_action is not None
-                    and default_action.objectName() in MEASURE_ACTION_NAMES
-                )
-                or is_measure_menu(menu)
-            ):
-                return menu
-            return None
+    def _remember_button_action(self, action):
+        self.measure_button.setDefaultAction(action)
+        if action is not self.action:
+            self.native_default = action
+        QgsSettings().setValue(DEFAULT_MEASURE_SETTING, action.objectName())
 
-        # The toolbar dropdown is not the main-window QMenu named
-        # "mMenuMeasure". Resolve the actual widget created for the native
-        # toolbar action first.
-        if toolbar is not None:
-            toolbar_actions = []
-            if native_measure_action is not None:
-                toolbar_actions.append(native_measure_action)
-            toolbar_actions.extend(
-                action
-                for action in toolbar.actions()
-                if action.objectName() in MEASURE_ACTION_NAMES
-                and action not in toolbar_actions
-            )
-            for action in toolbar_actions:
-                menu = menu_from_button(toolbar.widgetForAction(action))
-                if menu is not None:
-                    return menu
+    def _remember_native_measure(self):
+        self._remember_shortcut_action(self.native_measure)
 
-        containers = []
-        if toolbar is not None:
-            containers.append(toolbar)
-        containers.append(self.iface.mainWindow())
-        seen_buttons = set()
-        for container in containers:
-            for tool_button in container.findChildren(QToolButton):
-                button_id = id(tool_button)
-                if button_id in seen_buttons:
-                    continue
-                seen_buttons.add(button_id)
-                menu = menu_from_button(tool_button)
-                if menu is not None:
-                    return menu
+    def _activate_from_measure_button(self):
+        self._remember_shortcut_action(self.action)
+        self.activate_measurement_tool()
 
-        # Some builds attach the dropdown directly to the native QAction.
-        if native_measure_action is not None:
-            action_menu = native_measure_action.menu()
-            if is_measure_menu(action_menu):
-                return action_menu
-        return None
+    def _remember_shortcut_action(self, action):
+        self.shortcut_action = action
+        QgsSettings().setValue(SHORTCUT_MEASURE_SETTING, action.objectName())
 
-    def _add_action_to_measure_dropdown(self):
-        if not self._ensure_action_in_measure_dropdown():
-            toolbar = self._attributes_tool_bar()
-            if toolbar is not None:
-                toolbar.addAction(self.action)
-                self.attributes_toolbar = toolbar
-            else:
-                self.iface.addToolBarIcon(self.action)
-                self.fallback_toolbar_icon = True
+    def _update_fallback_shortcut(self):
+        self.fallback_shortcut.setEnabled(MEASURE_SHORTCUT not in self.native_measure.shortcuts())
 
-    def _ensure_action_in_measure_dropdown(self):
-        if self.action is None:
-            return False
-
-        native_action = self._native_measure_action()
-        toolbar = self._attributes_tool_bar()
-        native_menu = self._find_measure_menu(toolbar, native_action)
-
-        if native_action is not None and self.action_group is None:
-            action_group = native_action.actionGroup()
-            if action_group is not None:
-                action_group.addAction(self.action)
-                self.action_group = action_group
-
-        if native_menu is not None:
-            if self.attributes_toolbar is not None:
-                self.attributes_toolbar.removeAction(self.action)
-                self.attributes_toolbar = None
-            if self.fallback_toolbar_icon:
-                self.iface.removeToolBarIcon(self.action)
-                self.fallback_toolbar_icon = False
-            if self.action not in native_menu.actions():
-                native_menu.addAction(self.action)
-            self.native_menu = native_menu
+    def eventFilter(self, watched, event):
+        if (watched is self.native_measure and event.type() == QEvent.Type.Shortcut
+                and event.key() == MEASURE_SHORTCUT and not event.isAmbiguous()):
+            self._activate_shortcut()
             return True
-        return False
+        return super().eventFilter(watched, event)
 
-    def _remove_action_from_measure_tools(self):
-        if self.native_menu is not None:
-            self.native_menu.removeAction(self.action)
-        if self.attributes_toolbar is not None:
-            self.attributes_toolbar.removeAction(self.action)
-        if self.fallback_toolbar_icon and self.action is not None:
-            self.iface.removeToolBarIcon(self.action)
+    def _activate_shortcut(self):
+        self.shortcut_action.trigger()
 
-        if self.action_group is not None:
-            self.action_group.removeAction(self.action)
+    def _restore_measure_button(self):
+        if self.measure_button is None:
+            return
+        self.native_measure.removeEventFilter(self)
+        self.native_measure.triggered.disconnect(self._remember_native_measure)
+        self.native_measure.changed.disconnect(self._update_fallback_shortcut)
+        self.fallback_shortcut.setEnabled(False)
+        self.fallback_shortcut.deleteLater()
+        self.fallback_shortcut = None
+        self.measure_button.triggered.disconnect(self._remember_button_action)
+        self.measure_button.setDefaultAction(self.native_default)
+        self.measure_button.removeAction(self.action)
+        self.measure_button = None
 
-        self.native_menu = None
-        self.attributes_toolbar = None
-        self.action_group = None
-        self.fallback_toolbar_icon = False
-
-    def activate_measurement_tool(self, checked=False):
+    def activate_measurement_tool(self):
         if self.map_tool is None:
             return
-        if not checked and self.iface.mapCanvas().mapTool() is self.map_tool:
-            self.action.setChecked(True)
+        if self.iface.mapCanvas().mapTool() is self.map_tool:
+            self._map_tool_activated()
             return
         self.map_tool.activate_tool()
 
     def _map_tool_activated(self):
         if self.action is not None:
             self.action.setChecked(True)
+        if self.ospt_action is not None:
+            self.ospt_action.setChecked(True)
 
     def _map_tool_deactivated(self):
         if self.action is not None:
             self.action.setChecked(False)
+        if self.ospt_action is not None:
+            self.ospt_action.setChecked(False)
 
     def unload(self):
-        if self.action is not None:
-            self.iface.removePluginMenu(PLUGIN_MENU, self.action)
-            self._remove_action_from_measure_tools()
+        self._restore_measure_button()
+        if self.ospt is not None:
+            self.ospt.unload()
+            self.ospt = None
 
         if self.map_tool is not None:
             self.map_tool.shutdown()
@@ -743,7 +1001,11 @@ class CadMeasurementPlugin:
         if self.action is not None:
             self.action.deleteLater()
             self.action = None
+        if self.ospt_action is not None:
+            self.ospt_action.deleteLater()
+            self.ospt_action = None
 
         if self.translator is not None:
             QCoreApplication.removeTranslator(self.translator)
             self.translator = None
+        self.deleteLater()

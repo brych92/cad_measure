@@ -1,26 +1,34 @@
 [general]
-name=CAD Measure tool
+name=CAD Measure tool DEV
 
 qgisMinimumVersion=3.16
+qgisMaximumVersion=4.99
 supportsQt6=true
 
-description=CAD-like measurement of distance, angle and area in the current project CRS.
+description=Interactive CAD-style measurement of lengths, angles and areas with snapping and project units.
+description[uk]=Інтерактивне CAD-вимірювання довжин, кутів і площ із прив’язуванням та одиницями проєкту.
 
-description[uk]=CAD-вимірювання довжини, кута та площі у системі координат поточного проєкту.
+about=<p><b>CAD Measure tool</b> is available in the standard QGIS measurement dropdown on the Attributes toolbar.</p><p>Place points on the map and see the measurements update instantly:</p><ul><li>total polyline length;</li><li>length of the last segment;</li><li>angle at the current vertex;</li><li>area of the outlined polygon.</li></ul><p>The tool follows the project snapping configuration, measurement units, precision and locale. Measurements are planar in a projected CRS and geodesic in a geographic CRS.</p><p><b>Controls:</b> left-click to add a point; Backspace or Delete to remove the last point; right-click or Esc to clear the measurement; press Esc again to exit the tool.</p><div>Developed as part of the <a href="https://ospt.in.ua/en/"><b>Open Spatial Planning Tools in Ukraine</b></a> initiative.</div>
+about[uk]=<p><b>CAD Measure tool</b> доступний у стандартному списку інструментів вимірювання QGIS на панелі «Атрибути».</p><p>Ставте точки на карті й одразу отримуйте:</p><ul><li>сумарну довжину лінії;</li><li>довжину останнього відрізка;</li><li>кут у поточній вершині;</li><li>площу окресленого полігона.</li></ul><p>Інструмент враховує налаштування прив’язування, одиниці вимірювання, точність і локаль проєкту. У проєктованих системах координат вимірювання виконуються на площині, а в географічних — геодезично.</p><p><b>Керування:</b> ліва кнопка миші — додати точку; Backspace або Delete — видалити останню точку; права кнопка миші або Esc — очистити вимірювання; повторне натискання Esc — вийти з інструмента.</p><div>Плагін розроблено в межах ініціативи <a href="https://ospt.in.ua/"><b>«Відкриті інструменти просторового планування в Україні»</b></a>.</div>
 
-about=Adds CAD measurement to the standard QGIS measurement dropdown on the Attributes toolbar and to the Plugins menu. Uses project snapping and the standard QGIS measurement appearance.
-about[uk]=Додає CAD-вимірювання до стандартного списку інструментів вимірювання на панелі «Атрибути» та до меню «Плагіни». Використовує прив’язування проєкту і стандартне оформлення вимірювань QGIS.
-
-version=1.0.0
+version=1.0.1
 
 author=Стьопа
 email=brych92@gmail.com
 
 category=Vector
+tags=measurement,CAD,distance,length,angle,area,snapping,geodesic
 
-tracker=https://github.com/brych92/CRS_Magic/issues
-repository=https://github.com/brych92/CRS_Magic
+tracker=https://github.com/brych92/cad_measure/issues
+repository=https://github.com/brych92/cad_measure
 icon=icon.png
 experimental=false
-homepage=https://github.com/brych92/CRS_Magic
-changelog= 1 - перша
+deprecated=false
+homepage=https://github.com/brych92/cad_measure
+changelog=Version 1.0.1
+    - Initial release.
+    - Interactive length, segment, angle and area measurement.
+    - Project snapping, units, precision and locale support.
+    - Compatible with QGIS 3 and QGIS 4 (Qt 5 and Qt 6).
+
+
